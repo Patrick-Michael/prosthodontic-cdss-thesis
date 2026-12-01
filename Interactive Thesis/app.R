@@ -1,4 +1,3 @@
-
 # ---- 1. Libraries and existing Sankey ----
 
 pacman::p_load(shiny, networkD3, htmlwidgets)
@@ -19,36 +18,29 @@ sections <- read.csv(
 references <- read.csv(
   "thesis_references.csv",
   stringsAsFactors = FALSE,
-  fileEncoding = "UTF-8-BOM"
+  encoding = "UTF-8"
 )
 
 # `links` comes from sankey.R.
 # Original thesis content comes from the CSVs.
 
-
 section_row <- function(code) {
-  
   index <- match(code, sections$code)
-  
   if (is.na(index)) return(NULL)
-  
   sections[index, , drop = FALSE]
 }
 
-
 section_title <- function(code) {
-  
   item <- section_row(code)
-  
   if (is.null(item)) return(code)
-  
   paste(code, item$display_title[[1]])
 }
 
 
 # Exclude figures, tables, and captions as agreed.
 
-section_body <- function(code) {
+section_body <- function(code, full = FALSE) {
+  if (code == "references") return(as.character(bibliography()))
   
   item <- section_row(code)
   
@@ -57,6 +49,7 @@ section_body <- function(code) {
   html <- item$body_html[[1]]
   
   if (is.na(html) || !nzchar(html)) return("")
+  if (full) return(html)
   
   html <- gsub(
     '(?s)<figure\\b[^>]*>.*?</figure>',
@@ -204,49 +197,73 @@ section_reference_ids <- function(codes) {
 }
 
 
-reference_list <- function(codes) {
+# Both readers use the same canonical reference records.
+
+reference_entry <- function(i, whole_entry = FALSE) {
+  entry <- references$entry[[i]]
+  url <- references$url[[i]]
   
-  ids <- section_reference_ids(codes)
+  if (is.na(url) || !nzchar(url)) return(entry)
   
-  cited <- references[
-    match(ids, references$reference_id),
-    ,
-    drop = FALSE
-  ]
+  if (whole_entry) return(
+    tags$a(
+      href = url,
+      target = "_blank",
+      rel = "noopener noreferrer",
+      entry
+    )
+  )
   
-  cited <- cited[
-    !is.na(cited$reference_id),
-    ,
-    drop = FALSE
-  ]
-  
-  if (!nrow(cited)) return(NULL)
+  if (!endsWith(entry, url)) return(
+    tags$a(
+      href = url,
+      target = "_blank",
+      rel = "noopener noreferrer",
+      entry
+    )
+  )
   
   tagList(
-    
+    substr(entry, 1L, nchar(entry) - nchar(url)),
+    tags$a(
+      href = url,
+      target = "_blank",
+      rel = "noopener noreferrer",
+      url
+    )
+  )
+}
+
+
+bibliography <- function() {
+  tagList(
+    lapply(order(references$source_order), function(i) {
+      tags$p(
+        class = "thesis-reference",
+        id = references$reference_id[[i]],
+        reference_entry(i)
+      )
+    })
+  )
+}
+
+
+reference_list <- function(codes) {
+  
+  indices <- match(
+    section_reference_ids(codes),
+    references$reference_id
+  )
+  
+  indices <- indices[!is.na(indices)]
+  
+  if (!length(indices)) return(NULL)
+  
+  tagList(
     h3("References cited in these sections"),
-    
     tags$ul(
-      lapply(seq_len(nrow(cited)), function(i) {
-        
-        entry <- cited$entry[[i]]
-        url <- cited$url[[i]]
-        
-        tags$li(
-          if (!is.na(url) && nzchar(url)) {
-            
-            tags$a(
-              href = url,
-              target = "_blank",
-              rel = "noopener noreferrer",
-              entry
-            )
-            
-          } else {
-            
-            entry
-          }
-        )
+      lapply(indices, function(i) {
+        tags$li(reference_entry(i, whole_entry = TRUE))
       })
     )
   )
@@ -482,12 +499,10 @@ section_links <- function(codes, heading) {
   if (!length(codes)) return(NULL)
   
   tagList(
-    
     div(
       class = "section-role",
       heading
     ),
-    
     lapply(codes, section_button)
   )
 }
@@ -556,11 +571,8 @@ section_reader <- function(code) {
     h4(section_title(code)),
     
     if (nzchar(html)) {
-      
       HTML(html)
-      
     } else {
-      
       p("No text in this section of the current draft.")
     }
   )
@@ -1138,13 +1150,1730 @@ data = list(
 )
 
 
+# ---- 6b. Full e-book: one section hierarchy and bibliography ----
+
+# Virtual lists are populated from the actual figure/table elements in the
+# chapter templates. Their IDs and captions are not reconstructed.
+
+for (kind in c("figure", "table")) {
+  row <- sections[1, , drop = FALSE]
+  row$code <- paste0("list_of_", kind, "s")
+  row$heading <- paste0("List of ", tools::toTitleCase(kind), "s")
+  row$display_title <- row$heading
+  row$parent_code <- ""
+  row$level <- 1L
+  row$style <- "Generated front matter"
+  row$sort_order <- if (kind == "figure") -2L else -1L
+  row$body_text <- ""
+  row$body_html <- as.character(
+    tags$ul(class = "ebook-media-list", `data-media-kind` = kind)
+  )
+  row$has_text <- 1L
+  sections <- rbind(sections, row)
+}
+
+sections$parent_code[is.na(sections$parent_code)] <- ""
+sections <- sections[order(sections$sort_order), , drop = FALSE]
+
+
+# Check every ancestor chain, including cycles disconnected from the roots.
+
+validate_hierarchy <- function() {
+  
+  stopifnot(
+    !anyDuplicated(sections$code),
+    all(nzchar(sections$code)),
+    all(sections$parent_code %in% c("", sections$code))
+  )
+  
+  for (code in sections$code) {
+    
+    visited <- character(0)
+    
+    while (nzchar(code)) {
+      
+      if (code %in% visited) {
+        stop("Circular thesis hierarchy: ", code)
+      }
+      
+      visited <- c(visited, code)
+      code <- section_row(code)$parent_code[[1]]
+    }
+  }
+}
+
+validate_hierarchy()
+
+
+ebook_children <- function(code) {
+  sections$code[sections$parent_code == code]
+}
+
+
+ebook_contents_entry <- function(code) {
+  
+  item <- section_row(code)
+  children <- ebook_children(code)
+  
+  link <- tags$a(
+    href = paste0("#ebook-passage-", code),
+    `data-ebook-code` = code,
+    item$heading[[1]]
+  )
+  
+  tags$li(
+    if (length(children)) {
+      tags$details(
+        tags$summary(link),
+        tags$ul(lapply(children, ebook_contents_entry))
+      )
+    } else link
+  )
+}
+
+
+ebook_passages <- function(code) {
+  
+  item <- section_row(code)
+  
+  heading_tag <- switch(
+    as.character(item$level[[1]]),
+    "1" = tags$h2,
+    "2" = tags$h3,
+    "3" = tags$h4,
+    "4" = tags$h5,
+    tags$h5
+  )
+  
+  html <- section_body(code, full = TRUE)
+  
+  tagList(
+    tags$section(
+      id = paste0("ebook-passage-", code),
+      class = "ebook-passage",
+      `data-code` = code,
+      heading_tag(item$heading[[1]]),
+      
+      if (nzchar(html)) {
+        div(class = "ebook-body", HTML(html))
+      }
+    ),
+    
+    lapply(ebook_children(code), ebook_passages)
+  )
+}
+
+
+ebook_ui <- function() {
+  
+  roots <- ebook_children("")
+  
+  tags$section(
+    id = "ebook-section",
+    
+    div(
+      class = "ebook-shell",
+      
+      h2("E-book"),
+      
+      div(
+        class = "ebook-layout",
+        
+        tags$nav(
+          class = "ebook-contents",
+          `aria-label` = "Thesis contents",
+          h3("Contents"),
+          tags$ul(lapply(roots, ebook_contents_entry))
+        ),
+        
+        div(
+          class = "ebook-page",
+          
+          # Inert templates: only the current chapter is mounted in the DOM.
+          
+          lapply(roots, function(code) {
+            
+            htmltools::tag(
+              "template",
+              list(
+                `data-chapter` = code,
+                `data-title` = section_row(code)$heading[[1]],
+                
+                tags$article(
+                  class = "ebook-chapter",
+                  `data-chapter` = code,
+                  ebook_passages(code)
+                )
+              )
+            )
+          }),
+          
+          div(id = "ebook-current"),
+          
+          div(
+            class = "ebook-pager",
+            
+            tags$button(
+              type = "button",
+              id = "ebook-previous",
+              class = "btn btn-default",
+              disabled = NA,
+              "Previous"
+            ),
+            
+            tags$button(
+              type = "button",
+              id = "ebook-next",
+              class = "btn btn-default",
+              disabled = NA,
+              "Next"
+            )
+          )
+        )
+      ),
+      
+      tags$dialog(
+        id = "ebook-figure-dialog",
+        class = "ebook-figure-dialog",
+        `aria-label` = "Thesis figure or table",
+        
+        div(
+          class = "ebook-figure-tools",
+          
+          tags$button(
+            type = "button",
+            id = "ebook-figure-size",
+            class = "btn btn-default",
+            `aria-pressed` = "false",
+            "Actual size"
+          ),
+          
+          tags$a(
+            id = "ebook-figure-source",
+            target = "_blank",
+            rel = "noopener noreferrer",
+            "Open original image"
+          ),
+          
+          tags$button(
+            type = "button",
+            id = "ebook-figure-close",
+            class = "btn btn-default",
+            "Close"
+          )
+        ),
+        
+        div(
+          class = "ebook-figure-scroll",
+          tags$img(alt = "")
+        ),
+        
+        div(class = "ebook-figure-description")
+      )
+    )
+  )
+}
+
+
 # ---- 7. User interface ----
-
-
 
 ui <- fluidPage(
   
   tags$head(
+    
+    tags$style(HTML('
+
+/* Full thesis reader; scoped to the new section. */
+
+#ebook-section {
+  scroll-margin-top: 60px;
+  padding: 38px 5% 60px;
+  background: #f7f8fa;
+}
+
+#ebook-section .ebook-shell {
+  max-width: 1500px;
+  margin: auto;
+}
+
+#ebook-section .ebook-layout {
+  display: grid;
+  grid-template-columns: minmax(230px, 30%) minmax(0, 1fr);
+  gap: 24px;
+  align-items: start;
+}
+
+#ebook-section .ebook-contents {
+  position: sticky;
+  top: 66px;
+  max-height: calc(100vh - 86px);
+  overflow: auto;
+  background: #fff;
+  border: 1px solid #ddd;
+  border-radius: 6px;
+  padding: 16px;
+}
+
+#ebook-section .ebook-contents h3 {
+  margin: 0 0 12px;
+  font-size: 17px;
+}
+
+#ebook-section .ebook-contents ul {
+  list-style: none;
+  padding: 0 0 0 12px;
+  margin: 0;
+}
+
+#ebook-section .ebook-contents > ul {
+  padding: 0;
+}
+
+#ebook-section .ebook-contents li {
+  margin: 3px 0;
+}
+
+#ebook-section .ebook-contents summary {
+  cursor: pointer;
+  color: #555;
+}
+
+#ebook-section .ebook-contents a {
+  color: #333;
+  display: inline-block;
+  padding: 5px 7px;
+  font-size: 13px;
+  line-height: 1.45;
+  border-radius: 3px;
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+
+#ebook-section .ebook-contents summary a {
+  display: inline;
+  padding-left: 3px;
+}
+
+#ebook-section .ebook-contents a:hover {
+  color: #23608a;
+  text-decoration: underline;
+}
+
+#ebook-section .ebook-contents a[aria-current="location"] {
+  background: #e6efec;
+  color: #225d4d;
+  font-weight: bold;
+}
+
+#ebook-section .ebook-page {
+  min-width: 0;
+  border: 1px solid #ddd;
+  border-radius: 6px;
+  background: #fff;
+  padding: clamp(18px, 4vw, 48px);
+}
+
+#ebook-section .ebook-chapter {
+  max-width: 930px;
+  margin: auto;
+}
+
+#ebook-section .ebook-passage {
+  margin-bottom: 25px;
+}
+
+#ebook-section .ebook-passage h2 {
+  font-size: 28px;
+  line-height: 1.32;
+  margin: 0 0 24px;
+}
+
+#ebook-section .ebook-passage h3 {
+  font-size: 22px;
+  line-height: 1.4;
+  margin: 30px 0 14px;
+}
+
+#ebook-section .ebook-passage h4 {
+  font-size: 18px;
+  line-height: 1.45;
+  margin: 24px 0 12px;
+}
+
+#ebook-section .ebook-passage h5 {
+  font-size: 16px;
+  font-weight: bold;
+  line-height: 1.45;
+  margin: 20px 0 10px;
+}
+
+#ebook-section .ebook-body {
+  font-size: 16px;
+  line-height: 1.75;
+  overflow-wrap: break-word;
+}
+
+#ebook-section .ebook-body p {
+  margin: 0 0 15px;
+}
+
+#ebook-section .ebook-body a {
+  color: #23608a;
+}
+
+#ebook-section .ebook-body figure {
+  margin: 28px 0;
+}
+
+#ebook-section .ebook-body figure img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 0 auto;
+  cursor: zoom-in;
+}
+
+#ebook-section .ebook-body figcaption,
+#ebook-section .ebook-body .thesis-caption {
+  font-size: 13px;
+  font-style: italic;
+  line-height: 1.5;
+  margin: 10px 0 20px;
+  color: #444;
+}
+
+#ebook-section .ebook-table-scroll {
+  max-width: 100%;
+  overflow-x: auto;
+  margin: 20px 0 10px;
+}
+
+#ebook-section .thesis-table {
+  border-collapse: collapse;
+  width: 100%;
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+#ebook-section .thesis-table th,
+#ebook-section .thesis-table td {
+  border: 1px solid #888;
+  padding: 10px;
+  vertical-align: top;
+}
+
+#ebook-section .thesis-table th {
+  background: #edf0f1;
+  font-weight: bold;
+}
+
+#ebook-section .thesis-table p {
+  margin: 0 0 6px;
+}
+
+#ebook-section .thesis-table p:last-child {
+  margin-bottom: 0;
+}
+
+#ebook-section .ebook-body .thesis-reference {
+  padding-left: 1.5em;
+  text-indent: -1.5em;
+}
+
+#ebook-section .ebook-passage,
+#ebook-section .ebook-body [id],
+#ebook-section .ebook-table-scroll {
+  scroll-margin-top: 72px;
+}
+
+#ebook-section .ebook-body span[id]:empty {
+  display: block;
+}
+
+#ebook-section .ebook-pager {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  border-top: 1px solid #ddd;
+  margin-top: 28px;
+  padding-top: 18px;
+}
+
+#ebook-section .ebook-pager button {
+  text-align: left;
+  white-space: normal;
+  max-width: 48%;
+}
+
+#ebook-section .ebook-media-list li {
+  margin: 0 0 12px;
+}
+
+#ebook-section .ebook-figure-dialog {
+  width: min(94vw, 1450px);
+  max-width: 94vw;
+  max-height: 92vh;
+  padding: 16px;
+  border: 1px solid #ccc;
+  border-radius: 6px;
+}
+
+#ebook-section .ebook-figure-dialog::backdrop {
+  background: rgba(0,0,0,.65);
+}
+
+#ebook-section .ebook-figure-tools {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+#ebook-section .ebook-figure-scroll {
+  max-height: 72vh;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+#ebook-section .ebook-figure-dialog {
+  overscroll-behavior: contain;
+}
+
+#ebook-section .ebook-figure-tools [hidden] {
+  display: none !important;
+}
+
+#ebook-section .ebook-figure-scroll .thesis-table {
+  min-width: max(100%, 560px);
+}
+
+#ebook-section .ebook-figure-scroll img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: auto;
+}
+
+#ebook-section .ebook-figure-scroll.is-actual-size img {
+  max-width: none;
+}
+
+#ebook-section .ebook-figure-description {
+  margin-top: 10px;
+  font-size: 14px;
+}
+
+@media (max-width: 991px) {
+
+  #ebook-section {
+    padding: 24px 3% 40px;
+  }
+
+  #ebook-section .ebook-layout {
+    grid-template-columns: 1fr;
+    gap: 14px;
+  }
+
+  #ebook-section .ebook-contents {
+    position: static;
+    max-height: 38vh;
+  }
+
+  #ebook-section .ebook-passage h2 {
+    font-size: 24px;
+  }
+
+  #ebook-section .ebook-passage h3 {
+    font-size: 20px;
+  }
+}
+
+
+/* Shared abbreviation controls, including dynamically opened modals. */
+
+.thesis-abbr {
+  display: inline;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-decoration: underline dotted;
+  text-underline-offset: 3px;
+  cursor: help;
+}
+
+.thesis-abbr:focus-visible {
+  outline: 2px solid #23608a;
+  outline-offset: 2px;
+}
+
+.thesis-abbr-tooltip {
+  position: fixed;
+  z-index: 2100;
+  max-width: min(320px, calc(100vw - 16px));
+  padding: 8px 12px;
+  background: #222;
+  color: #fff;
+  border-radius: 4px;
+  font-size: 13px;
+  line-height: 1.4;
+  pointer-events: none;
+}
+
+.thesis-abbr-tooltip[hidden] {
+  display: none;
+}
+
+')),
+    
+    tags$script(HTML('
+
+(function () {
+
+  "use strict";
+
+  function initEbook() {
+
+    const book = document.getElementById("ebook-section");
+
+    if (!book || book.dataset.ready === "true") return;
+
+    const templates = Array.from(
+      book.querySelectorAll("template[data-chapter]")
+    );
+
+    const host = book.querySelector("#ebook-current");
+
+    const contents = Array.from(
+      book.querySelectorAll(".ebook-contents a[data-ebook-code]")
+    );
+
+    const previous = book.querySelector("#ebook-previous");
+    const next = book.querySelector("#ebook-next");
+
+    const passageChapter = new Map();
+    const anchorCode = new Map();
+    const media = {figure: [], table: []};
+    const dictionary = new Map();
+
+    let chapter = null;
+    let activeCode = null;
+    let scrollFrame = 0;
+    let explicitScrollY = null;
+
+
+    // Index the source templates once; their content is not in the live DOM.
+
+    templates.forEach(function (template) {
+
+      template.content.querySelectorAll(".ebook-passage").forEach(function (passage) {
+
+        const code = passage.dataset.code;
+
+        if (passageChapter.has(code)) {
+          throw new Error("Duplicate passage: " + code);
+        }
+
+        passageChapter.set(code, template);
+
+        passage.querySelectorAll(".ebook-body [id]").forEach(function (el) {
+
+          if (anchorCode.has(el.id)) {
+            throw new Error("Duplicate thesis anchor: " + el.id);
+          }
+
+          anchorCode.set(el.id, code);
+
+          const kind = el.matches("figure")
+            ? "figure"
+            : el.matches("table")
+              ? "table"
+              : null;
+
+          if (!kind) return;
+
+          const caption = kind === "figure"
+            ? el.querySelector("figcaption")
+            : el.nextElementSibling;
+
+          if (
+            !caption ||
+            (kind === "table" && !caption.matches(".thesis-caption"))
+          ) {
+            throw new Error("Missing caption: " + el.id);
+          }
+
+          media[kind].push({
+            anchor: el.id,
+            code: code,
+            caption: caption.textContent.trim()
+          });
+        });
+
+        if (code === "abbreviations") {
+
+          passage.querySelectorAll("table tr").forEach(function (row) {
+
+            const cells = row.querySelectorAll("td");
+
+            if (cells.length === 2) {
+              dictionary.set(
+                cells[0].textContent.trim(),
+                cells[1].textContent.trim()
+              );
+            }
+          });
+        }
+      });
+    });
+
+
+    templates.forEach(function (template) {
+
+      template.content.querySelectorAll("[data-media-kind]").forEach(function (list) {
+
+        media[list.dataset.mediaKind].forEach(function (item) {
+
+          const li = document.createElement("li");
+          const a = document.createElement("a");
+
+          a.href = "#" + item.anchor;
+          a.dataset.ebookCode = item.code;
+          a.dataset.ebookAnchor = item.anchor;
+          a.textContent = item.caption;
+
+          li.appendChild(a);
+          list.appendChild(li);
+        });
+      });
+    });
+
+
+    templates.forEach(function (template) {
+
+      template.content.querySelectorAll("a.thesis-xref").forEach(function (a) {
+
+        if (
+          anchorCode.get(a.getAttribute("href").slice(1)) !==
+          a.dataset.sectionCode
+        ) {
+          throw new Error(
+            "Invalid cross-reference: " + a.getAttribute("href")
+          );
+        }
+      });
+    });
+
+
+    // One abbreviation decorator, shared by the reader, abstract and modals.
+
+    const escapeRegex = s =>
+      s.replace(/[.*+?^${}()|[\\]\\\\]/g, "\\\\$&");
+
+    const pattern = dictionary.size
+      ? new RegExp(
+          "\\\\b(?:" +
+          Array.from(dictionary.keys())
+            .sort((a,b) => b.length-a.length)
+            .map(escapeRegex)
+            .join("|") +
+          ")\\\\b",
+          "g"
+        )
+      : null;
+
+
+    function annotate(root) {
+
+      if (!pattern || root.dataset.abbreviationsReady) return;
+
+      root.dataset.abbreviationsReady = "true";
+
+      const walker = document.createTreeWalker(
+        root,
+        NodeFilter.SHOW_TEXT,
+        {
+          acceptNode: node =>
+            node.parentElement.closest(
+              "a, abbr, script, style, button, [data-code=abbreviations], [data-code=references]"
+            )
+              ? NodeFilter.FILTER_REJECT
+              : NodeFilter.FILTER_ACCEPT
+        }
+      );
+
+      const nodes = [];
+
+      while (walker.nextNode()) {
+        nodes.push(walker.currentNode);
+      }
+
+      nodes.forEach(function (node) {
+
+        const value = node.nodeValue;
+
+        pattern.lastIndex = 0;
+
+        let match;
+        let end = 0;
+
+        const fragment = document.createDocumentFragment();
+
+        while ((match = pattern.exec(value)) !== null) {
+
+          fragment.appendChild(
+            document.createTextNode(
+              value.slice(end, match.index)
+            )
+          );
+
+          const button = document.createElement("button");
+
+          button.type = "button";
+          button.className = "thesis-abbr";
+          button.textContent = match[0];
+
+          button.dataset.expansion = dictionary.get(match[0]);
+
+          button.setAttribute(
+            "aria-label",
+            match[0] + ": " + button.dataset.expansion
+          );
+
+          fragment.appendChild(button);
+
+          end = match.index + match[0].length;
+        }
+
+        if (end) {
+
+          fragment.appendChild(
+            document.createTextNode(value.slice(end))
+          );
+
+          node.replaceWith(fragment);
+        }
+      });
+    }
+
+
+    const tooltip = document.createElement("div");
+
+    tooltip.className = "thesis-abbr-tooltip";
+    tooltip.id = "thesis-abbr-tooltip";
+
+    tooltip.setAttribute("role", "tooltip");
+
+    tooltip.hidden = true;
+
+    document.body.appendChild(tooltip);
+
+    let trigger = null;
+
+
+    function hideExplanation() {
+
+      if (trigger) {
+        trigger.removeAttribute("aria-describedby");
+      }
+
+      trigger = null;
+      tooltip.hidden = true;
+    }
+
+
+    function showExplanation(button) {
+
+      hideExplanation();
+
+      trigger = button;
+
+      tooltip.textContent = button.dataset.expansion;
+      tooltip.hidden = false;
+
+      button.setAttribute("aria-describedby", tooltip.id);
+
+      const rect = button.getBoundingClientRect();
+
+      tooltip.style.left = Math.max(
+        8,
+        Math.min(
+          rect.left,
+          innerWidth - tooltip.offsetWidth - 8
+        )
+      ) + "px";
+
+      tooltip.style.top = (
+        rect.bottom + tooltip.offsetHeight + 8 < innerHeight
+          ? rect.bottom + 5
+          : Math.max(
+              8,
+              rect.top - tooltip.offsetHeight - 5
+            )
+      ) + "px";
+    }
+
+
+    document.addEventListener("pointerover", e => {
+
+      const b = e.target.closest(".thesis-abbr");
+
+      if (b && e.pointerType === "mouse") {
+        showExplanation(b);
+      }
+    });
+
+
+    document.addEventListener("pointerout", e => {
+
+      if (
+        e.target.closest(".thesis-abbr") === trigger &&
+        document.activeElement !== trigger
+      ) {
+        hideExplanation();
+      }
+    });
+
+
+    document.addEventListener("focusin", e => {
+
+      const b = e.target.closest(".thesis-abbr");
+
+      if (b) showExplanation(b);
+    });
+
+
+    document.addEventListener("focusout", e => {
+
+      if (e.target === trigger) hideExplanation();
+    });
+
+
+    document.addEventListener("click", e => {
+
+      const b = e.target.closest(".thesis-abbr");
+
+      if (b) {
+        showExplanation(b);
+      } else {
+        hideExplanation();
+      }
+    });
+
+
+    document.addEventListener("keydown", e => {
+
+      if (e.key === "Escape" && trigger) {
+
+        e.stopPropagation();
+        hideExplanation();
+      }
+    }, true);
+
+
+    document.querySelectorAll(
+      ".abstract-content, .reader-section"
+    ).forEach(annotate);
+
+
+    new MutationObserver(function (mutations) {
+
+      mutations.forEach(m => m.addedNodes.forEach(function (node) {
+
+        if (node.nodeType !== 1) return;
+
+        if (node.matches(".reader-section, .abstract-content")) {
+          annotate(node);
+        }
+
+        node.querySelectorAll(
+          ".reader-section, .abstract-content"
+        ).forEach(annotate);
+
+      }));
+
+    }).observe(document.body, {
+      childList: true,
+      subtree: true
+    });
+
+
+    function updatePager() {
+
+      const index = templates.indexOf(chapter);
+
+      [
+        [previous, index-1, "Previous"],
+        [next, index+1, "Next"]
+      ].forEach(function (item) {
+
+        const button = item[0];
+        const dest = templates[item[1]];
+
+        button.disabled = !dest;
+
+        button.dataset.ebookCode = dest
+          ? dest.dataset.chapter
+          : "";
+
+        button.textContent = dest
+          ? item[2] + ": " + dest.dataset.title
+          : item[2];
+      });
+    }
+
+
+    function markActive(code) {
+
+      if (activeCode === code) return;
+
+      const link = contents.find(
+        a => a.dataset.ebookCode === code
+      );
+
+      if (!link) return;
+
+      const oldLink = contents.find(
+        a => a.dataset.ebookCode === activeCode
+      );
+
+      const rootSelector = ".ebook-contents > ul > li";
+
+      if (
+        !oldLink ||
+        oldLink.closest(rootSelector) !== link.closest(rootSelector)
+      ) {
+
+        book.querySelectorAll(
+          ".ebook-contents > ul > li > details"
+        ).forEach(details => {
+
+          details.open = details.contains(link);
+        });
+      }
+
+      if (oldLink) {
+        oldLink.removeAttribute("aria-current");
+      }
+
+      activeCode = code;
+
+      link.setAttribute("aria-current", "location");
+
+      for (
+        let parent = link.parentElement;
+        parent && parent !== book;
+        parent = parent.parentElement
+      ) {
+
+        if (parent.tagName === "DETAILS") {
+          parent.open = true;
+        }
+      }
+
+      const nav = link.closest(".ebook-contents");
+
+      const bounds = nav.getBoundingClientRect();
+      const rect = link.getBoundingClientRect();
+
+      if (rect.top < bounds.top) {
+
+        nav.scrollTop += rect.top - bounds.top - 8;
+
+      } else if (rect.bottom > bounds.bottom) {
+
+        nav.scrollTop += rect.bottom - bounds.bottom + 8;
+      }
+    }
+
+
+    function mount(template) {
+
+      if (chapter === template) return;
+
+      hideExplanation();
+
+      host.replaceChildren(
+        template.content.cloneNode(true)
+      );
+
+      chapter = template;
+
+      host.querySelectorAll(".thesis-table").forEach(function (table) {
+
+        const wrapper = document.createElement("div");
+
+        wrapper.className = "ebook-table-scroll";
+        wrapper.tabIndex = 0;
+
+        wrapper.setAttribute(
+          "aria-label",
+          "Scrollable table"
+        );
+
+        table.parentNode.insertBefore(wrapper, table);
+        wrapper.appendChild(table);
+      });
+
+      annotate(host.firstElementChild);
+
+      updatePager();
+    }
+
+
+    function readingOffset() {
+
+      const nav = document.querySelector(".book-navigation");
+
+      return (
+        nav ? nav.getBoundingClientRect().height : 0
+      ) + 18;
+    }
+
+
+    function navigate(code, anchor, scroll) {
+
+      const template = passageChapter.get(code);
+
+      if (
+        !template ||
+        (anchor && anchorCode.get(anchor) !== code)
+      ) return false;
+
+      mount(template);
+
+      const passage = document.getElementById(
+        "ebook-passage-" + code
+      );
+
+      let target = anchor
+        ? document.getElementById(anchor)
+        : passage;
+
+      if (target.matches("span:empty")) {
+        target = passage;
+      }
+
+      if (target.matches("table")) {
+        target = target.parentElement;
+      }
+
+      markActive(code);
+
+      if (scroll !== false) {
+
+        if (!target.hasAttribute("tabindex")) {
+          target.tabIndex = -1;
+        }
+
+        target.focus({preventScroll:true});
+
+        window.scrollTo({
+
+          top:
+            window.scrollY +
+            target.getBoundingClientRect().top -
+            readingOffset(),
+
+          behavior: "instant"
+        });
+
+        explicitScrollY = window.scrollY;
+      }
+
+      return true;
+    }
+
+
+    function trackReading() {
+
+      scrollFrame = 0;
+
+      if (dialog.open) return;
+
+      if (
+        explicitScrollY !== null &&
+        Math.abs(window.scrollY-explicitScrollY) < 1
+      ) return;
+
+      explicitScrollY = null;
+
+      const area = host.getBoundingClientRect();
+      const line = readingOffset() + 4;
+
+      if (area.top > innerHeight || area.bottom < line) return;
+
+      const visible = Array.from(
+        host.querySelectorAll(".ebook-passage")
+      );
+
+      let current = visible[0];
+
+      for (const p of visible) {
+
+        if (p.getBoundingClientRect().top <= line) {
+
+          current = p;
+
+        } else {
+
+          break;
+        }
+      }
+
+      if (current) markActive(current.dataset.code);
+    }
+
+
+    function scheduleTracking() {
+
+      if (!scrollFrame) {
+
+        scrollFrame = requestAnimationFrame(trackReading);
+      }
+    }
+
+
+    window.addEventListener("scroll", function () {
+
+      hideExplanation();
+      scheduleTracking();
+
+    }, {passive:true});
+
+
+    window.addEventListener("resize", function () {
+
+      explicitScrollY = null;
+
+      hideExplanation();
+      scheduleTracking();
+    });
+
+
+    // ---- Return history for internal cross-references ----
+
+    let returnOrigin = null;
+
+    const internalLinkSelector =
+      "a.thesis-xref[data-section-code], a[data-ebook-anchor]";
+
+    const returnButton = document.createElement("button");
+
+    returnButton.type = "button";
+    returnButton.className = "btn btn-default";
+    returnButton.hidden = true;
+
+    returnButton.style.cssText =
+      "position:fixed;right:20px;top:70px;z-index:1021;max-width:calc(100vw - 40px);white-space:normal;box-shadow:0 2px 8px #0002;display:none";
+
+    book.appendChild(returnButton);
+
+
+    function updateReturnButton() {
+
+      returnButton.hidden = returnOrigin === null;
+
+      returnButton.style.display = returnOrigin
+        ? ""
+        : "none";
+
+      returnButton.textContent = "← Return to previous location";
+    }
+
+
+    function saveOrigin(control) {
+
+      const passage = control.closest(".ebook-passage");
+      const modal = control.closest(".modal");
+      const root = modal || passage;
+
+      if (
+        !root ||
+        !chapter ||
+        (modal && !window.ebookReaderRequest)
+      ) return;
+
+      const table = control.closest(".ebook-table-scroll");
+
+      returnOrigin = {
+
+        code: passage
+          ? passage.dataset.code
+          : activeCode,
+
+        linkIndex: Array.from(
+          root.querySelectorAll(internalLinkSelector)
+        ).indexOf(control),
+
+        top: control.getBoundingClientRect().top,
+
+        pageY: window.scrollY,
+
+        tableX: table
+          ? table.scrollLeft
+          : null,
+
+        modalRequest: modal
+          ? {...window.ebookReaderRequest}
+          : null,
+
+        modalY: modal
+          ? modal.querySelector(".modal-body").scrollTop
+          : null
+      };
+
+      updateReturnButton();
+    }
+
+
+    function highlightOrigin(link) {
+
+      if (!link) return;
+
+      link.focus({preventScroll: true});
+
+      link.animate([
+
+        {
+          backgroundColor: "#d2e8de",
+          outline: "2px solid #225d4d"
+        },
+
+        {
+          backgroundColor: "transparent",
+          outline: "2px solid transparent"
+        }
+
+      ], {duration: 1800});
+    }
+
+
+    returnButton.addEventListener("click", function () {
+
+      if (!returnOrigin) return;
+
+      const origin = returnOrigin;
+
+      returnOrigin = null;
+
+      updateReturnButton();
+
+      if (!navigate(origin.code, "", false)) return;
+
+
+      // Restore a contextual reading window.
+
+      if (origin.modalRequest) {
+
+        window.scrollTo({
+          top: origin.pageY,
+          behavior: "instant"
+        });
+
+        explicitScrollY = window.scrollY;
+
+        window.jQuery(document).one(
+          "shown.bs.modal",
+          function (event) {
+
+            const modal = event.target;
+
+            const link = modal.querySelectorAll(
+              internalLinkSelector
+            )[origin.linkIndex];
+
+            modal.querySelector(
+              ".modal-body"
+            ).scrollTop = origin.modalY;
+
+            highlightOrigin(link);
+          }
+        );
+
+        window.bookRead(
+          origin.modalRequest.kind,
+          origin.modalRequest.id
+        );
+
+        return;
+      }
+
+
+      // Restore the original e-book passage and link.
+
+      const passage = document.getElementById(
+        "ebook-passage-" + origin.code
+      );
+
+      const link = passage.querySelectorAll(
+        internalLinkSelector
+      )[origin.linkIndex];
+
+
+      if (link) {
+
+        const table = link.closest(".ebook-table-scroll");
+
+        if (table && origin.tableX !== null) {
+
+          table.scrollLeft = origin.tableX;
+        }
+
+        highlightOrigin(link);
+
+        const top = Math.max(
+          readingOffset(),
+          Math.min(
+            origin.top,
+            innerHeight - link.offsetHeight - 20
+          )
+        );
+
+        window.scrollTo({
+
+          top:
+            window.scrollY +
+            link.getBoundingClientRect().top -
+            top,
+
+          behavior: "instant"
+        });
+
+      } else {
+
+        window.scrollTo({
+          top: origin.pageY,
+          behavior: "instant"
+        });
+      }
+
+      explicitScrollY = window.scrollY;
+    });
+
+
+    // ---- Shared navigation handler ----
+
+    document.addEventListener("click", function (event) {
+
+      if (
+        event.defaultPrevented ||
+        event.button !== 0 ||
+        event.ctrlKey ||
+        event.metaKey ||
+        event.shiftKey ||
+        event.altKey
+      ) return;
+
+
+      const figureLink = event.target.closest("figure a");
+
+      if (
+        figureLink &&
+        book.contains(figureLink) &&
+        figureLink.querySelector("img")
+      ) {
+
+        if (
+          openMedia(
+            figureLink.closest("figure"),
+            figureLink
+          )
+        ) {
+
+          event.preventDefault();
+        }
+
+        return;
+      }
+
+
+      const control = event.target.closest(
+        "[data-ebook-code], a.thesis-xref[data-section-code]"
+      );
+
+      if (!control || control.disabled) return;
+
+      const code =
+        control.dataset.ebookCode ||
+        control.dataset.sectionCode;
+
+      const anchor =
+        control.dataset.ebookAnchor ||
+        (
+          control.classList.contains("thesis-xref")
+            ? control.getAttribute("href").slice(1)
+            : ""
+        );
+
+      if (
+        !passageChapter.has(code) ||
+        (anchor && anchorCode.get(anchor) !== code)
+      ) return;
+
+
+      // Figure and table references open without navigating.
+
+      if (anchor) {
+
+        const target = passageChapter
+          .get(code)
+          .content
+          .getElementById(anchor);
+
+        if (
+          target &&
+          target.matches("figure, table") &&
+          openMedia(target, control)
+        ) {
+
+          event.preventDefault();
+          return;
+        }
+      }
+
+
+      event.preventDefault();
+
+      if (anchor && control.matches(internalLinkSelector)) {
+
+        saveOrigin(control);
+      }
+
+      const modal = control.closest(".modal");
+
+      if (
+        modal &&
+        window.jQuery &&
+        typeof window.jQuery.fn.modal === "function"
+      ) {
+
+        window.jQuery(modal)
+          .one("hidden.bs.modal", () => navigate(code, anchor))
+          .modal("hide");
+
+      } else {
+
+        navigate(code, anchor);
+      }
+    });
+
+
+    // ---- Shared figure and table pop-up ----
+
+    const dialog = book.querySelector("#ebook-figure-dialog");
+
+    const fullImage = dialog.querySelector("img");
+
+    const imageScroll = dialog.querySelector(
+      ".ebook-figure-scroll"
+    );
+
+    const zoom = dialog.querySelector("#ebook-figure-size");
+
+    const close = dialog.querySelector("#ebook-figure-close");
+
+    const source = dialog.querySelector("#ebook-figure-source");
+
+    const description = dialog.querySelector(
+      ".ebook-figure-description"
+    );
+
+    let opener = null;
+    let mediaScrollY = 0;
+
+
+    function openMedia(target, control) {
+
+      if (typeof dialog.showModal !== "function") return false;
+
+      const isFigure = target.matches("figure");
+
+      const caption = isFigure
+
+        ? target.querySelector("figcaption")
+
+        : target.nextElementSibling;
+
+      if (
+        !caption ||
+        (!isFigure && !caption.matches(".thesis-caption"))
+      ) return false;
+
+      const image = isFigure
+
+        ? target.querySelector("img")
+
+        : null;
+
+      if (isFigure && !image) return false;
+
+
+      // A link inside an open table replaces its contents,
+      // not the reading origin.
+
+      if (!dialog.open) {
+
+        opener = control;
+        mediaScrollY = window.scrollY;
+      }
+
+      hideExplanation();
+
+      dialog.setAttribute(
+        "aria-label",
+        isFigure ? "Thesis figure" : "Thesis table"
+      );
+
+      description.textContent = caption.textContent.trim();
+
+      zoom.hidden = source.hidden = !isFigure;
+
+      imageScroll.classList.remove("is-actual-size");
+
+      zoom.textContent = "Actual size";
+
+      zoom.setAttribute("aria-pressed", "false");
+
+
+      if (isFigure) {
+
+        fullImage.src = image.getAttribute("src");
+
+        fullImage.alt = image.alt;
+
+        const original = image.closest("a");
+
+        source.href = original
+
+          ? original.getAttribute("href")
+
+          : image.getAttribute("src");
+
+        imageScroll.replaceChildren(fullImage);
+
+      } else {
+
+        fullImage.removeAttribute("src");
+
+        const table = target.cloneNode(true);
+
+        table.removeAttribute("id");
+
+        table.querySelectorAll("[id]").forEach(
+          el => el.removeAttribute("id")
+        );
+
+        imageScroll.replaceChildren(table);
+      }
+
+
+      if (!dialog.open) {
+
+        dialog.showModal();
+      }
+
+      imageScroll.scrollTop = 0;
+      imageScroll.scrollLeft = 0;
+
+      close.focus({preventScroll:true});
+
+      return true;
+    }
+
+
+    zoom.addEventListener("click", function () {
+
+      const actual = imageScroll.classList.toggle(
+        "is-actual-size"
+      );
+
+      zoom.textContent = actual
+
+        ? "Fit to window"
+
+        : "Actual size";
+
+      zoom.setAttribute(
+        "aria-pressed",
+        String(actual)
+      );
+    });
+
+
+    // Prevent an underlying Bootstrap contextual reader
+    // from stealing dialog focus.
+
+    dialog.addEventListener("focusin", function (event) {
+
+      if (opener && opener.closest(".modal")) {
+
+        event.stopPropagation();
+      }
+    });
+
+
+    close.addEventListener(
+      "click",
+      () => dialog.close()
+    );
+
+
+    dialog.addEventListener("close", function () {
+
+      fullImage.removeAttribute("src");
+
+      imageScroll.replaceChildren();
+
+      if (opener && opener.isConnected) {
+
+        opener.focus({preventScroll:true});
+      }
+
+      if (window.scrollY !== mediaScrollY) {
+
+        window.scrollTo({
+          top: mediaScrollY,
+          behavior: "instant"
+        });
+      }
+
+      explicitScrollY = window.scrollY;
+
+      opener = null;
+    });
+
+
+    navigate(
+      passageChapter.has("abstract")
+        ? "abstract"
+        : templates[0].dataset.chapter,
+      "",
+      false
+    );
+
+    book.dataset.ready = "true";
+  }
+
+
+  if (document.readyState === "loading") {
+
+    document.addEventListener(
+      "DOMContentLoaded",
+      initEbook
+    );
+
+  } else {
+
+    initEbook();
+  }
+
+})();
+
+')),
     
     tags$style(HTML('
 
@@ -1171,77 +2900,78 @@ ui <- fluidPage(
       }
 
 
-/* Landing artwork */
+      /* Landing artwork */
 
-.intro-screen {
-  position: relative;
-  overflow: hidden;
-  isolation: isolate;
-}
+      .intro-screen {
+        position: relative;
+        overflow: hidden;
+        isolation: isolate;
+      }
 
-.intro-screen::before,
-.intro-screen::after {
-  content: "";
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  width: 30%;
-  background-image: url("landing-art.png");
-  background-repeat: no-repeat;
-  background-size: auto 95%;
-  opacity: 0.65;
-  pointer-events: none;
-  z-index: -1;
-}
+      .intro-screen::before,
+      .intro-screen::after {
+        content: "";
+        position: absolute;
+        top: 0;
+        bottom: 0;
+        width: 30%;
+        background-image: url("landing-art.png");
+        background-repeat: no-repeat;
+        background-size: auto 95%;
+        opacity: 0.65;
+        pointer-events: none;
+        z-index: -1;
+      }
 
-/* Pink and yellow artwork on the left */
 
-.intro-screen::before {
-  left: 0;
-  background-position: 10% center;
+      /* Pink and yellow artwork on the left */
 
-  -webkit-mask-image: linear-gradient(
-    to right,
-    black 0%,
-    black 20%,
-    transparent 100%
-  );
+      .intro-screen::before {
+        left: 0;
+        background-position: 10% center;
 
-  mask-image: linear-gradient(
-    to right,
-    black 0%,
-    black 20%,
-    transparent 100%
-  );
-}
+        -webkit-mask-image: linear-gradient(
+          to right,
+          black 0%,
+          black 20%,
+          transparent 100%
+        );
 
-/* Green and purple artwork on the right */
+        mask-image: linear-gradient(
+          to right,
+          black 0%,
+          black 20%,
+          transparent 100%
+        );
+      }
 
-.intro-screen::after {
-  right: 0;
-  background-position: 90% center;
 
-  -webkit-mask-image: linear-gradient(
-    to left,
-    black 0%,
-    black 20%,
-    transparent 100%
-  );
+      /* Green and purple artwork on the right */
 
-  mask-image: linear-gradient(
-    to left,
-    black 0%,
-    black 20%,
-    transparent 100%
-  );
-}
+      .intro-screen::after {
+        right: 0;
+        background-position: 90% center;
 
-.intro-content,
-.scroll-cue {
-  position: relative;
-  z-index: 1;
-}
+        -webkit-mask-image: linear-gradient(
+          to left,
+          black 0%,
+          black 20%,
+          transparent 100%
+        );
 
+        mask-image: linear-gradient(
+          to left,
+          black 0%,
+          black 20%,
+          transparent 100%
+        );
+      }
+
+      .intro-content,
+      .scroll-cue {
+        position: relative;
+        z-index: 1;
+      }
 
       .intro-content {
         max-width: 1000px;
@@ -1570,6 +3300,8 @@ ui <- fluidPage(
 
       window.bookRead = function(kind, id) {
 
+        window.ebookReaderRequest = {kind: kind, id: id};
+
         Shiny.setInputValue(
           "reader_request",
           {kind: kind, id: id},
@@ -1631,7 +3363,8 @@ ui <- fluidPage(
     class = "book-navigation",
     tags$a(href = "#introduction", "Introduction"),
     tags$a(href = "#traceability-section", "Traceability"),
-    tags$a(href = "#demonstration-section", "Demonstration")
+    tags$a(href = "#demonstration-section", "Demonstration"),
+    tags$a(href = "#ebook-section", "E-book")
   ),
   
   
@@ -1702,7 +3435,9 @@ ui <- fluidPage(
         "Master's thesis · Interactive edition"
       ),
       
-      h1("Design and Development of a Dual-Facing Clinical Decision Support System for Shared Decision-Making in Prosthodontics"),
+      h1(
+        "Design and Development of a Dual-Facing Clinical Decision Support System for Shared Decision-Making in Prosthodontics"
+      ),
       
       div(
         class = "intro-byline",
@@ -1756,7 +3491,7 @@ ui <- fluidPage(
         class = "intro-demo-link",
         "View demonstration"
       )
-     ),
+    ),
     
     tags$a(
       href = "#traceability-section",
@@ -1863,8 +3598,6 @@ ui <- fluidPage(
         )
       ),
       
-      
-      
       fluidRow(
         
         column(
@@ -1932,14 +3665,10 @@ ui <- fluidPage(
               controls = NA,
               preload = "metadata",
               class = "media-video"
-            ),
-            
-            
+            )
           )
         )
       ),
-      
-      
       
       div(
         class = "media-card",
@@ -1959,7 +3688,12 @@ ui <- fluidPage(
         )
       )
     )
-  )
+  ),
+  
+  
+  # ---- Full thesis e-book ----
+  
+  ebook_ui()
 )
 
 
